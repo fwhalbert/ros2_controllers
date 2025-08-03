@@ -115,7 +115,7 @@ controller_interface::CallbackReturn OmniWheelDriveController::on_configure(
         cmd_vel_timeout_ == rclcpp::Duration::from_seconds(0.0) ||
         current_time_diff < cmd_vel_timeout_)
       {
-        received_velocity_msg_.set(*msg);
+        received_velocity_msg_ptr_.set(std::move(msg));
       }
       else
       {
@@ -247,18 +247,20 @@ const char * OmniWheelDriveController::feedback_type() const
   return params_.position_feedback ? HW_IF_POSITION : HW_IF_VELOCITY;
 }
 
-controller_interface::return_type OmniWheelDriveController::update_reference_from_subscribers(
-  const rclcpp::Time & time, const rclcpp::Duration &)
+controller_interface::return_type OmniWheelDriveController::update_reference_from_subscribers()
 {
   auto logger = get_node()->get_logger();
+  auto time = get_node()->now();
 
-  auto current_ref_op = received_velocity_msg_.try_get();
-  if (current_ref_op.has_value())
+  std::shared_ptr<TwistStamped> last_command_msg;
+  received_velocity_msg_ptr_.get(last_command_msg);
+  if (last_command_msg ==nullptr)
   {
-    command_msg_ = current_ref_op.value();
+     RCLCPP_WARN(logger, "Velocity message received was a nullptr.");
+    return controller_interface::return_type::ERROR;
   }
 
-  const auto age_of_last_command = time - command_msg_.header.stamp;
+  const auto age_of_last_command = time - last_command_msg->header.stamp;
   // Brake if cmd_vel has timeout, override the stored command
   if (age_of_last_command > cmd_vel_timeout_)
   {
@@ -267,12 +269,12 @@ controller_interface::return_type OmniWheelDriveController::update_reference_fro
     reference_interfaces_[2] = 0.0;
   }
   else if (
-    std::isfinite(command_msg_.twist.linear.x) && std::isfinite(command_msg_.twist.linear.y) &&
-    std::isfinite(command_msg_.twist.angular.z))
+    std::isfinite(last_command_msg->twist.linear.x) && std::isfinite(last_command_msg->twist.linear.y) &&
+    std::isfinite(last_command_msg->twist.angular.z))
   {
-    reference_interfaces_[0] = command_msg_.twist.linear.x;
-    reference_interfaces_[1] = command_msg_.twist.linear.y;
-    reference_interfaces_[2] = command_msg_.twist.angular.z;
+    reference_interfaces_[0] = last_command_msg->twist.linear.x;
+    reference_interfaces_[1] = last_command_msg->twist.linear.y;
+    reference_interfaces_[2] = last_command_msg->twist.angular.z;
   }
   else
   {
@@ -312,7 +314,7 @@ controller_interface::return_type OmniWheelDriveController::update_and_write_com
     {
       // Get wheel feedback
       const std::optional<double> wheel_feedback_op =
-        registered_wheel_handles_[i].feedback.value().get().get_optional();
+        registered_wheel_handles_[i].feedback.value().get().get_value();
       if (!wheel_feedback_op.has_value())
       {
         RCLCPP_DEBUG(logger, "Unable to retrieve data from [%zu] wheel feedback!", i);
@@ -342,31 +344,33 @@ controller_interface::return_type OmniWheelDriveController::update_and_write_com
   {
     tf2::Quaternion orientation;
     orientation.setRPY(0.0, 0.0, odometry_.getHeading());
-
-    odometry_message_.header.stamp = get_node()->now();
-    odometry_message_.pose.pose.position.x = odometry_.getX();
-    odometry_message_.pose.pose.position.y = odometry_.getY();
-    odometry_message_.pose.pose.orientation.x = orientation.x();
-    odometry_message_.pose.pose.orientation.y = orientation.y();
-    odometry_message_.pose.pose.orientation.z = orientation.z();
-    odometry_message_.pose.pose.orientation.w = orientation.w();
-    odometry_message_.twist.twist.linear.x = odometry_.getLinearXVel();
-    odometry_message_.twist.twist.linear.y = odometry_.getLinearYVel();
-    odometry_message_.twist.twist.angular.z = odometry_.getAngularVel();
-    realtime_odometry_publisher_->try_publish(odometry_message_);
-
-    if (params_.enable_odom_tf)
+    if (realtime_odometry_publisher_->trylock())
     {
-      transform_.header.stamp = get_node()->now();
-      transform_.transform.translation.x = odometry_.getX();
-      transform_.transform.translation.y = odometry_.getY();
-      transform_.transform.rotation.x = orientation.x();
-      transform_.transform.rotation.y = orientation.y();
-      transform_.transform.rotation.z = orientation.z();
-      transform_.transform.rotation.w = orientation.w();
-      tf2_msgs::msg::TFMessage odometry_transform_message;
-      odometry_transform_message.transforms.push_back(transform_);
-      realtime_odometry_transform_publisher_->try_publish(odometry_transform_message);
+      auto & odometry_message = realtime_odometry_publisher_->msg_;
+      odometry_message.header.stamp = time;
+      odometry_message.pose.pose.position.x = odometry_.getX();
+      odometry_message.pose.pose.position.y = odometry_.getY();
+      odometry_message.pose.pose.orientation.x = orientation.x();
+      odometry_message.pose.pose.orientation.y = orientation.y();
+      odometry_message.pose.pose.orientation.z = orientation.z();
+      odometry_message.pose.pose.orientation.w = orientation.w();
+      odometry_message.twist.twist.linear.x = odometry_.getLinearXVel();
+      odometry_message.twist.twist.linear.y = odometry_.getLinearYVel();
+      odometry_message.twist.twist.angular.z = odometry_.getAngularVel();
+      realtime_odometry_publisher_->unlockAndPublish();
+    }
+
+    if (params_.enable_odom_tf && realtime_odometry_transform_publisher_->trylock())
+    {
+      auto & transform = realtime_odometry_transform_publisher_->msg_.transforms.front();
+      transform.header.stamp = time;
+      transform.transform.translation.x = odometry_.getX();
+      transform.transform.translation.y = odometry_.getY();
+      transform.transform.rotation.x = orientation.x();
+      transform.transform.rotation.y = orientation.y();
+      transform.transform.rotation.z = orientation.z();
+      transform.transform.rotation.w = orientation.w();
+      realtime_odometry_transform_publisher_->unlockAndPublish();
     }
   }
 
@@ -398,12 +402,12 @@ controller_interface::CallbackReturn OmniWheelDriveController::on_error(
 
 void OmniWheelDriveController::compute_and_set_wheel_velocities()
 {
-  bool set_command_result = true;
+  // bool set_command_result = true;
 
   double angle_bw_wheels = (2 * M_PI) / static_cast<double>(registered_wheel_handles_.size());
   for (size_t i = 0; i < static_cast<size_t>(registered_wheel_handles_.size()); ++i)
   {
-    set_command_result &= registered_wheel_handles_[i].velocity.get().set_value(
+    registered_wheel_handles_[i].velocity.get().set_value(
       ((std::sin((angle_bw_wheels * static_cast<double>(i)) + params_.wheel_offset) *
         reference_interfaces_[0]) -
        (std::cos((angle_bw_wheels * static_cast<double>(i)) + params_.wheel_offset) *
@@ -412,9 +416,9 @@ void OmniWheelDriveController::compute_and_set_wheel_velocities()
       params_.wheel_radius);
   }
 
-  rclcpp::Logger logger = get_node()->get_logger();
-  RCLCPP_DEBUG_EXPRESSION(
-    logger, !set_command_result, "Unable to set the command to one of the command handles!");
+  // rclcpp::Logger logger = get_node()->get_logger();
+  // RCLCPP_DEBUG_EXPRESSION(
+  //   logger, !set_command_result, "Unable to set the command to one of the command handles!");
 }
 
 bool OmniWheelDriveController::reset()
@@ -484,14 +488,14 @@ controller_interface::CallbackReturn OmniWheelDriveController::configure_wheel_h
 
 void OmniWheelDriveController::halt()
 {
-  bool set_command_result = true;
+  // bool set_command_result = true;
   for (const WheelHandle & wheel_handle : registered_wheel_handles_)
   {
-    set_command_result &= wheel_handle.velocity.get().set_value(0.0);
+    wheel_handle.velocity.get().set_value(0.0);
   }
   rclcpp::Logger logger = get_node()->get_logger();
-  RCLCPP_DEBUG_EXPRESSION(
-    logger, !set_command_result, "Unable to set the command to one of the command handles!");
+  // RCLCPP_DEBUG_EXPRESSION(
+  //   logger, !set_command_result, "Unable to set the command to one of the command handles!");
 }
 
 void OmniWheelDriveController::reset_buffers()
@@ -502,14 +506,8 @@ void OmniWheelDriveController::reset_buffers()
 
   // Fill RealtimeBox with NaNs so it will contain a known value
   // but still indicate that no command has yet been sent.
-  command_msg_.header.stamp = get_node()->now();
-  command_msg_.twist.linear.x = std::numeric_limits<double>::quiet_NaN();
-  command_msg_.twist.linear.y = std::numeric_limits<double>::quiet_NaN();
-  command_msg_.twist.linear.z = std::numeric_limits<double>::quiet_NaN();
-  command_msg_.twist.angular.x = std::numeric_limits<double>::quiet_NaN();
-  command_msg_.twist.angular.y = std::numeric_limits<double>::quiet_NaN();
-  command_msg_.twist.angular.z = std::numeric_limits<double>::quiet_NaN();
-  received_velocity_msg_.set(command_msg_);
+  const TwistStamped empty_twist;
+  received_velocity_msg_ptr_.set(std::make_shared<TwistStamped>(empty_twist));
 }
 
 bool OmniWheelDriveController::on_set_chained_mode(bool /*chained_mode*/) { return true; }
@@ -526,7 +524,7 @@ OmniWheelDriveController::on_export_reference_interfaces()
   {
     reference_interfaces.push_back(
       hardware_interface::CommandInterface(
-        get_node()->get_name() + reference_interface_names[i], hardware_interface::HW_IF_VELOCITY,
+        get_node()->get_name(), reference_interface_names[i],
         &reference_interfaces_[i]));
   }
 
