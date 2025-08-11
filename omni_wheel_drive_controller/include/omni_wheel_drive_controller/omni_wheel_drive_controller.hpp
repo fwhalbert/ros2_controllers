@@ -103,7 +103,6 @@ protected:
     nullptr;
   std::shared_ptr<realtime_tools::RealtimePublisher<tf2_msgs::msg::TFMessage>>
     realtime_odometry_transform_publisher_;
-  geometry_msgs::msg::TransformStamped transform_;
 
   void compute_and_set_wheel_velocities();
   const char * feedback_type() const;

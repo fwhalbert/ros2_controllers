@@ -184,8 +184,11 @@ controller_interface::CallbackReturn OmniWheelDriveController::on_configure(
     std::make_shared<realtime_tools::RealtimePublisher<tf2_msgs::msg::TFMessage>>(
       odometry_transform_publisher_);
 
-  transform_.header.frame_id = odom_frame_id;
-  transform_.child_frame_id = base_frame_id;
+  // keeping track of odom and base_link transforms only
+  auto & odometry_transform_message = realtime_odometry_transform_publisher_->msg_;
+  odometry_transform_message.transforms.resize(1);
+  odometry_transform_message.transforms.front().header.frame_id = odom_frame_id;
+  odometry_transform_message.transforms.front().child_frame_id = base_frame_id;
 
   return controller_interface::CallbackReturn::SUCCESS;
 }
